@@ -26,7 +26,7 @@ bool CEBakePlanetWeatherGlobe(const FCLCompiledPlanetRecipe& Plan, const FCEBiom
     Model.Weather.DaySeconds = Plan.SourceRecipe->RotationPeriodSeconds;
 
     TArray<double> Heights;
-    Plan.SampleHeightsMeters(Mesh.Directions, Heights);
+    Plan.SampleExteriorHeightsMeters(Mesh.Directions, Heights);
     Positions.Reset(Mesh.Directions.Num());
     TArray<FVector> Normals;
     Normals.SetNumZeroed(Mesh.Directions.Num());

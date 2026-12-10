@@ -1,6 +1,48 @@
 #include "Misc/AutomationTest.h"
 #if WITH_CE_LANDFORM
 #include "Weather/CEWeatherGlobe.h"
+#include "Climate/CEBiomePlacement.h"
+#include "Climate/CEPlanetWeatherInputs.h"
+#include "Model/CLPlanetRecipe.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCEWeatherVolumeExteriorTest, "Catalyst.Ecosystem.Weather.VolumeExterior",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCEWeatherVolumeExteriorTest::RunTest(const FString&)
+{
+    FString Error;
+    auto Recipe = FCLPlanetCompiler::BasePlanet();
+    Recipe.Coordinates = ECLTerrainCoordinates::SphericalSurface;
+    Recipe.bUseBaseVolume = true;
+    Recipe.BaseVolume.ApplyCharacter(.65);
+    const auto Plan = FCLPlanetCompiler::Compile(Recipe, Error);
+    if (!Plan) { AddError(Error); return false; }
+
+    const auto Mesh = FCEWeatherGlobeMesh::Make();
+    FCEPlanetWeather Field;
+    TArray<FVector> Positions;
+    if (!CEBakePlanetWeatherGlobe(*Plan, FCEBiomePlacementPlan{}, Mesh,
+        FCEPlanetEcosystem::MakeDefault(), Field, Positions, Error, nullptr))
+    {
+        AddError(Error);
+        return false;
+    }
+    TArray<double> Exterior, Layer;
+    Plan->SampleExteriorHeightsMeters(Mesh.Directions, Exterior);
+    Plan->SampleHeightsMeters(Mesh.Directions, Layer);
+    double WorstError = 0.;
+    double VolumeRelief = 0.;
+    for (int32 Index = 0; Index < Positions.Num(); ++Index)
+    {
+        WorstError = FMath::Max(WorstError, FMath::Abs(Positions[Index].Length() - Plan->RadiusMeters - Exterior[Index]));
+        VolumeRelief = FMath::Max(VolumeRelief, FMath::Abs(Exterior[Index] - Layer[Index]));
+    }
+    TestEqual(TEXT("Weather bakes every sampled exterior direction"), Positions.Num(), Mesh.Directions.Num());
+    TestTrue(TEXT("The fixture has relief from its volume"), VolumeRelief > 1.);
+    TestTrue(TEXT("Weather positions follow the volume exterior"), WorstError < 1.e-5);
+    return true;
+}
+
 #include "Algo/Reverse.h"
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCEWeatherGlobeTest,"Catalyst.Ecosystem.Weather.GlobeTopologyAndGuide",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FCEWeatherGlobeTest::RunTest(const FString&)
