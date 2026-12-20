@@ -126,6 +126,8 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Biome Core|Planet") FSoftObjectPath RuntimeGraph;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Biome Core|Planet", meta=(ClampMin="32",Units="m")) double NearRadiusMeters=150;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Biome Core|Planet", meta=(ClampMin="100",Units="m")) double DistantRadiusMeters=1500;
+    /** Use the native player view frustum for distant cells. Local detail stays omnidirectional. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Biome Core|Planet") bool bCullDistantByView=false;
 #if WITH_EDITOR
     FSimpleMulticastDelegate OnEcosystemChanged;
     virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;

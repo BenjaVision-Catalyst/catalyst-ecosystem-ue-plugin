@@ -6,6 +6,7 @@
 #include "Components/BoxComponent.h"
 #include "Animation/TransformProviderData.h"
 #include "PCGComponent.h"
+#include "RuntimeGen/SchedulingPolicies/PCGSchedulingPolicyDistanceAndDirection.h"
 #include "PCGGraph.h"
 #include "PCGSubsystem.h"
 #include "PCGWorldActor.h"
@@ -64,7 +65,7 @@ bool Inputs(ACLPlanet& Planet,FInputs& Out,FString& Error)
         !FMath::IsFinite(P->DistantRadiusMeters)||P->DistantRadiusMeters<P->NearRadiusMeters)
     {Error=TEXT("The ecosystem has content but its live deployment references or distances are incomplete.");return false;}
     Out.Key=TEXT("NativePCG=1|")+Out.Graph->GetPathName()+Out.Class->GetPathName()+Out.Definition->GetPathName()+Out.Cache->GetPathName()+P->WindTransformProvider.ToString();
-    for(auto* A:Out.Near)Out.Key+=TEXT("|N:")+A->GetPathName();for(auto* A:Out.Far)Out.Key+=TEXT("|F:")+A->GetPathName();Out.Key+=FString::Printf(TEXT("|%g|%g"),P->NearRadiusMeters,P->DistantRadiusMeters);Out.Key=FMD5::HashAnsiString(*Out.Key);return true;
+    for(auto* A:Out.Near)Out.Key+=TEXT("|N:")+A->GetPathName();for(auto* A:Out.Far)Out.Key+=TEXT("|F:")+A->GetPathName();Out.Key+=FString::Printf(TEXT("|%g|%g|%d"),P->NearRadiusMeters,P->DistantRadiusMeters,int(P->bCullDistantByView));Out.Key=FMD5::HashAnsiString(*Out.Key);return true;
 }
 bool Bind(AActor& A,const FInputs& I,bool Distant,FString& Error)
 {
@@ -186,7 +187,20 @@ void Update(ACLPlanet& Planet,FState& S)
             auto* State=NewObject<UCEBiomePlacementState>(A);A->AddInstanceComponent(State);State->RegisterComponent();State->bDistant=Far;
             if(!Bind(*A,I,Far,Error)){A->Destroy();S.Error=Error;continue;}
             auto* C=A->FindComponentByClass<UPCGComponent>();SetRadii(*C,(Far?Profile->DistantRadiusMeters:Profile->NearRadiusMeters)*100);
-            C->GenerationTrigger=EPCGComponentGenerationTrigger::GenerateAtRuntime;C->SetSchedulingPolicyClass(C->SchedulingPolicyClass);C->SetIsPartitioned(true);S.Sources.Add(A);
+            C->GenerationTrigger=EPCGComponentGenerationTrigger::GenerateAtRuntime;C->SetSchedulingPolicyClass(C->SchedulingPolicyClass);C->SetIsPartitioned(true);
+            if(Profile->bCullDistantByView)
+            {
+                auto* Policy=Cast<UPCGSchedulingPolicyDistanceAndDirection>(C->GetRuntimeGenSchedulingPolicy());
+                if(!Policy)
+                {
+                    A->Destroy();
+                    Clear(Planet,S);
+                    S.Error=TEXT("View culling requires the native distance and direction scheduling policy.");
+                    return;
+                }
+                Policy->bUseFrustumCulling=Far;
+            }
+            S.Sources.Add(A);
 #if WITH_EDITOR
             A->SetActorLabel(Far?TEXT("Ecosystem | Native distant canopy"):TEXT("Ecosystem | Native local detail"));
 #endif
