@@ -38,8 +38,29 @@ namespace
 {
 FTSTicker::FDelegateHandle Handle;
 FDelegateHandle CoverReady,CoverRetire;
+// PCG runs resized duplicates. They do not keep the original graph alive across GC.
+struct FScenerySourceGraph
+{
+    FSoftObjectPath Path;
+    TStrongObjectPtr<UPCGGraph> Graph;
+
+    UPCGGraph* Resolve(const FSoftObjectPath& Requested)
+    {
+        if(Path==Requested && IsValid(Graph.Get()))return Graph.Get();
+        Path=Requested;
+        Graph.Reset();
+        if(Path.IsNull())return nullptr;
+        TRACE_CPUPROFILER_EVENT_SCOPE(CEResolveScenerySourceGraph);
+        auto* Source=Path.ResolveObject();
+        if(!Source)Source=Path.TryLoad();
+        Graph.Reset(Cast<UPCGGraph>(Source));
+        if(Graph.IsValid())UE_LOG(LogTemp,Display,TEXT("Resolved scenery source graph %s"),*Path.ToString());
+        return Graph.Get();
+    }
+};
 struct FState
 {
+    FScenerySourceGraph SourceGraph;
     TArray<TWeakObjectPtr<AActor>> Sources;FString Error,Configuration;
     TSet<TWeakObjectPtr<UPCGComponent>> Products;
     bool CoverDirty=true;double LastCover=0;FString CoverAssignment;
@@ -62,7 +83,11 @@ bool Inputs(ACLPlanet& Planet,FInputs& Out,FString& Error)
         {auto* D=B.DistantBiomeCoreAsset.TryLoad();if(!D){Error=TEXT("Missing distant biome content: ")+B.DistantBiomeCoreAsset.ToString();return false;}Out.Far.Add(D);}
     }
     if(Out.Near.IsEmpty())return true;
-    Out.Graph=Cast<UPCGGraph>(P->RuntimeGraph.TryLoad());
+    // Readiness and the ticker share the planet's reference. Standalone inspection
+    // must not create persistent state for a planet outside a running world.
+    auto* State=States.Find(&Planet);
+    FScenerySourceGraph Inspection;
+    Out.Graph=(State?State->SourceGraph:Inspection).Resolve(P->RuntimeGraph);
     Out.Class=P->RegionActorClass.TryLoadClass<AActor>();Out.Definition=P->RegionDefinition.TryLoad();Out.Cache=P->LocalBiomeCache.TryLoad();
     Out.Wind=P->WindTransformProvider.IsNull()?nullptr:Cast<UTransformProviderData>(P->WindTransformProvider.TryLoad());
     if(!Out.Graph||!Out.Class||!Out.Definition||!Out.Cache||(!P->WindTransformProvider.IsNull()&&!Out.Wind)||
@@ -212,7 +237,7 @@ void SetRadii(UPCGComponent& C,double Radius)
 void Update(ACLPlanet& Planet,FState& S)
 {
     FInputs I;FString Error;if(!Inputs(Planet,I,Error)){if(S.Error!=Error){S.Error=Error;UE_LOG(LogTemp,Warning,TEXT("ECOSYSTEM_NATIVE_SCENERY: %s"),*Error);}return;}
-    if(I.Near.IsEmpty()){Clear(Planet,S);return;}
+    if(I.Near.IsEmpty()){S.SourceGraph={};Clear(Planet,S);return;}
     auto* Profile=CEPlanetEcosystemProfile(&Planet);bool Pending=false;auto Plan=CEGetPlanetBiomePlacement(&Planet,Profile,Pending,Error);if(!Plan)return;
     if(S.Configuration!=I.Key||S.Sources.IsEmpty())
     {
@@ -332,6 +357,28 @@ bool Tick(float)
 }
 }
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCEScenerySourceGraphTest,"Catalyst.Ecosystem.ScenerySourceGraph",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FCEScenerySourceGraphTest::RunTest(const FString&)
+{
+    TWeakObjectPtr<UPCGGraph> First=NewObject<UPCGGraph>();
+    FSoftObjectPath FirstPath(First.Get());
+    TWeakObjectPtr<UPCGGraph> Replacement;
+    {
+        FScenerySourceGraph Source;
+        TestTrue(TEXT("Resolve original"),Source.Resolve(FirstPath)==First.Get());
+        CollectGarbage(RF_NoFlags);
+        TestTrue(TEXT("Same source after collection"),First.IsValid() && Source.Resolve(FirstPath)==First.Get());
+        Replacement=NewObject<UPCGGraph>();
+        TestTrue(TEXT("Resolve replacement"),Source.Resolve(FSoftObjectPath(Replacement.Get()))==Replacement.Get());
+        CollectGarbage(RF_NoFlags);
+        TestFalse(TEXT("Previous graph released"),First.IsValid());
+        TestTrue(TEXT("Replacement retained"),Replacement.IsValid());
+    }
+    CollectGarbage(RF_NoFlags);
+    TestFalse(TEXT("Graph released on teardown"),Replacement.IsValid());
+    return true;
+}
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCEGroundCoverTest,"Catalyst.Ecosystem.GroundCoverProjection",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FCEGroundCoverTest::RunTest(const FString&)
