@@ -252,6 +252,15 @@ PCG runtime scheduler owns cells, radii, generation, cleanup and pooling. Defaul
 near detail uses 64 m cells within 150 m; canopy uses 512 m cells within 1,500 m.
 No custom spherical tile queue or player-distance scheduling loop remains.
 
+To share source-only work, author a hierarchical runtime graph with an
+Unbounded default and one explicit cell size. Place Change Grid Size before
+the generators and keep spatial queries on that grid, including independent
+exclusion queries via an execution dependency. Each source computes its own
+asset table. The transient graph scales its cell size to the detail or canopy
+tier without scaling the profile radii. Graphs without this layout keep the
+existing per-tier default. Check both grid sizes and the original sources
+with `pcg.LogProfilingData 1` during generation and restore its prior value.
+
 Generator graphs use VPP's native volume sampler with layer-change tracking.
 Classifier context resolves through native GetOriginalComponent, so partition
 actors use the accepted Planet frame, reference radius, seed, OceanHeight and

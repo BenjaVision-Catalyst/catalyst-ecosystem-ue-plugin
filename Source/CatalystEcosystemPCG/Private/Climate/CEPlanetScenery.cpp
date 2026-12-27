@@ -178,8 +178,25 @@ void Update(ACLPlanet& Planet,FState& S)
                 C->GenerationTrigger=EPCGComponentGenerationTrigger::GenerateOnDemand;
                 auto* Graph=DuplicateObject<UPCGGraph>(I.Graph,A);FindFProperty<FBoolProperty>(UPCGGraph::StaticClass(),TEXT("bUseHierarchicalGeneration"))->SetPropertyValue_InContainer(Graph,true);
                 FindFProperty<FBoolProperty>(UPCGGraph::StaticClass(),TEXT("bUse2DGrid"))->SetPropertyValue_InContainer(Graph,false);
-                auto* Grid=FindFProperty<FEnumProperty>(UPCGGraph::StaticClass(),TEXT("HiGenGridSize"));
-                Grid->GetUnderlyingProperty()->SetIntPropertyValue(Grid->ContainerPtrToValuePtr<void>(Graph),int64(Far?EPCGHiGenGrid::Grid512:EPCGHiGenGrid::Grid64));C->SetGraph(Graph);
+                // A single explicit cell grid below an unbounded root shares the
+                // source tables across cells. Scale only the transient graph.
+                PCGHiGenGrid::FSizeArray Sizes;
+                bool bUnbounded=false;
+                if (I.Graph->IsHierarchicalGenerationEnabled())
+                    I.Graph->GetGridSizes(Sizes,bUnbounded);
+                const auto Tier=Far?EPCGHiGenGrid::Grid512:EPCGHiGenGrid::Grid64;
+                if (bUnbounded && Sizes.Num()==1 && Sizes[0]>0)
+                {
+                    const double Scale=I.Graph->GetGridSizeMultiplier()*PCGHiGenGrid::GridToGridSize(Tier)/Sizes[0];
+                    FindFProperty<FDoubleProperty>(UPCGGraph::StaticClass(),TEXT("HiGenGridSizeMultiplier"))
+                        ->SetPropertyValue_InContainer(Graph,Scale);
+                }
+                else
+                {
+                    auto* Grid=FindFProperty<FEnumProperty>(UPCGGraph::StaticClass(),TEXT("HiGenGridSize"));
+                    Grid->GetUnderlyingProperty()->SetIntPropertyValue(Grid->ContainerPtrToValuePtr<void>(Graph),int64(Tier));
+                }
+                C->SetGraph(Graph);
             }
             if(auto* Box=A->FindComponentByClass<UBoxComponent>())
             {Box->SetBoxExtent(FVector(Planet.RadiusMeters*100),false);Box->SetVisibility(false);}
