@@ -248,6 +248,29 @@ void Update(ACLPlanet& Planet,FState& S)
                     auto* Grid=FindFProperty<FEnumProperty>(UPCGGraph::StaticClass(),TEXT("HiGenGridSize"));
                     Grid->GetUnderlyingProperty()->SetIntPropertyValue(Grid->ContainerPtrToValuePtr<void>(Graph),int64(Tier));
                 }
+#if !WITH_EDITOR
+                // Cooked CPU tasks and grid linkages describe the original asset.
+                // UE 5.9 skips compilation if *any* cooked tier exists, even if
+                // the requested runtime tier is absent. Drop the stale reference
+                // only on the resized copy. GPU graphs require their cooked data.
+                auto* CacheProperty=FindFProperty<FObjectProperty>(UPCGGraph::StaticClass(),TEXT("CookedCompilationData"));
+                if(auto* Data=CacheProperty?CacheProperty->GetObjectPropertyValue_InContainer(Graph):nullptr)
+                {
+                    auto* Tasks=FindFProperty<FMapProperty>(Data->GetClass(),TEXT("Tasks"));
+                    auto* Compute=FindFProperty<FMapProperty>(Data->GetClass(),TEXT("ComputeGraphs"));
+                    if(Tasks && Compute && CastField<FUInt32Property>(Tasks->KeyProp))
+                    {
+                        const uint32 Requested=PCGHiGenGrid::GridToGridSize(Tier);
+                        FScriptMapHelper Compiled(Tasks,Tasks->ContainerPtrToValuePtr<void>(Data));
+                        FScriptMapHelper GPU(Compute,Compute->ContainerPtrToValuePtr<void>(Data));
+                        if(!GPU.Num() && Compiled.Num() && Compiled.FindMapIndexWithKey(&Requested)==INDEX_NONE)
+                        {
+                            CacheProperty->SetObjectPropertyValue_InContainer(Graph,nullptr);
+                            UE_LOG(LogTemp,Display,TEXT("Compiling resized scenery graph %s for %u cm"),*Graph->GetName(),Requested);
+                        }
+                    }
+                }
+#endif
                 C->SetGraph(Graph);
             }
             if(auto* Box=A->FindComponentByClass<UBoxComponent>())
