@@ -28,6 +28,11 @@
 #include "Components/InstancedSkinnedMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Async/ParallelFor.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 namespace
 {
@@ -87,12 +92,64 @@ bool Bind(AActor& A,const FInputs& I,bool Distant,FString& Error)
         if(auto* P=FindFProperty<FNumericProperty>(A.GetClass(),Name))P->SetFloatingPointPropertyValue(P->ContainerPtrToValuePtr<void>(&A),0.);
     return true;
 }
+constexpr int32 CoverWidth=1024, CoverHeight=512;
+
+// Only the direction-to-cell mapping is invariant. Keep the assignment,
+// enabled flags and crown density live across PCG generation and retirement.
+const TArray<uint16>& CoverCells()
+{
+    static_assert(FCEBiomePlacementPlan::CellCount<=MAX_uint16);
+    static const TArray<uint16> Cells=[]()
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(CEProjectCoverCells);
+        TArray<uint16> Map;
+        Map.SetNumUninitialized(CoverWidth*CoverHeight);
+        TArray<FVector2D> Longitude;
+        Longitude.Reserve(CoverWidth);
+        for(int32 X=0;X<CoverWidth;++X)
+        {
+            const double Lon=((X+.5)/CoverWidth-.5)*2*UE_PI;
+            Longitude.Emplace(FMath::Cos(Lon),FMath::Sin(Lon));
+        }
+        ParallelFor(CoverHeight,[&](int32 Y)
+        {
+            const double Lat=(.5-(Y+.5)/CoverHeight)*UE_PI;
+            const double C=FMath::Cos(Lat), S=FMath::Sin(Lat);
+            for(int32 X=0;X<CoverWidth;++X)
+            {
+                const FVector D(C*Longitude[X].X,C*Longitude[X].Y,S);
+                const int32 Cell=FCEBiomePlacementPlan::CellIndex(D);
+                checkSlow(Cell>=0 && Cell<FCEBiomePlacementPlan::CellCount);
+                Map[Y*CoverWidth+X]=uint16(Cell);
+            }
+        });
+        return Map;
+    }();
+    return Cells;
+}
+
+void WriteCover(FColor* Pixels,const FCEBiomePlacementPlan& Plan,const FGuid& Id,bool bEnabled,TConstArrayView<float> Density)
+{
+    const auto& Cells=CoverCells();
+    check(Density.Num()==Cells.Num());
+    uint8 Mask[FCEBiomePlacementPlan::CellCount]={};
+    if(bEnabled)
+        for(int32 I=0;I<FMath::Min(Plan.Cells.Num(),FCEBiomePlacementPlan::CellCount);++I)
+            Mask[I]=Plan.Cells[I].BiomeId==Id?255:0;
+    for(int32 I=0;I<Cells.Num();++I)
+    {
+        const uint8 Green=Density[I]==0 ? 0 : uint8(FMath::RoundToInt(255*(1-FMath::Exp(-1.3*Density[I]))));
+        Pixels[I]=FColor(Mask[Cells[I]],Green,0,255);
+    }
+}
+
 void UpdateCover(ACLPlanet& Planet,UCEPlanetEcosystemAsset& Profile,const FCEBiomePlacementPlan& Plan,FState& State)
 {
     const double Now=FPlatformTime::Seconds();
     if(State.CoverAssignment!=Plan.AssignmentKey){State.CoverAssignment=Plan.AssignmentKey;State.CoverDirty=true;}
     if(!State.CoverDirty||Now-State.LastCover<.5)return;State.LastCover=Now;State.CoverDirty=false;
-    constexpr int32 Width=1024,Height=512;double Radius=0;
+    TRACE_CPUPROFILER_EVENT_SCOPE(CEUpdateGroundCover);
+    constexpr int32 Width=CoverWidth,Height=CoverHeight;double Radius=0;
     for(const auto& C:Plan.Cells)if(C.bSupported)Radius=FMath::Max(Radius,C.PositionMeters.Length());if(Radius<=0)return;
     TSet<UObject*> CrownMeshes;
     for(const auto& B:Profile.Ecosystem.Biomes)if(B.bEnabled)if(auto* Asset=B.DistantBiomeCoreAsset.TryLoad())
@@ -130,12 +187,7 @@ void UpdateCover(ACLPlanet& Planet,UCEPlanetEcosystemAsset& Profile,const FCEBio
             Found=&State.CoverTextures.Add(B.GroundCoverMaskParameter,TStrongObjectPtr<UTexture2D>(T));Planet.PresentationTextures.Add(B.GroundCoverMaskParameter,T);
         }
         auto* Bytes=static_cast<uint8*>(FMemory::Malloc(Width*Height*sizeof(FColor)));auto* Pixels=reinterpret_cast<FColor*>(Bytes);
-        for(int32 Y=0;Y<Height;++Y)for(int32 X=0;X<Width;++X)
-        {
-            const double Lat=(.5-(Y+.5)/Height)*UE_PI,Lon=((X+.5)/Width-.5)*2*UE_PI;const FVector D(FMath::Cos(Lat)*FMath::Cos(Lon),FMath::Cos(Lat)*FMath::Sin(Lon),FMath::Sin(Lat));
-            const int32 I=Y*Width+X;const int32 Cell=Plan.CellIndex(D);const bool Biome=B.bEnabled&&Plan.Cells.IsValidIndex(Cell)&&Plan.Cells[Cell].BiomeId==B.Id;
-            Pixels[I]=FColor(Biome?255:0,uint8(FMath::RoundToInt(255*(1-FMath::Exp(-1.3*Density[I])))),0,255);
-        }
+        WriteCover(Pixels,Plan,B.Id,B.bEnabled,Density);
         auto* Region=new FUpdateTextureRegion2D(0,0,0,0,Width,Height);
         Found->Get()->UpdateTextureRegions(0,1,Region,Width*sizeof(FColor),sizeof(FColor),Bytes,[](uint8* Data,const FUpdateTextureRegion2D* R){FMemory::Free(Data);delete R;});
     }
@@ -256,6 +308,40 @@ bool Tick(float)
     return true;
 }
 }
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCEGroundCoverTest,"Catalyst.Ecosystem.GroundCoverProjection",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FCEGroundCoverTest::RunTest(const FString&)
+{
+    FCEBiomePlacementPlan Plan;
+    Plan.Cells.SetNum(FCEBiomePlacementPlan::CellCount);
+    const FGuid Id(1,2,3,4);
+    TArray<float> Density;
+    TArray<FColor> Pixels;
+    Density.SetNumZeroed(CoverWidth*CoverHeight);
+    Pixels.SetNumUninitialized(Density.Num());
+    for(int32 Pass=0;Pass<3;++Pass)
+    {
+        for(int32 I=0;I<Plan.Cells.Num();++I) Plan.Cells[I].BiomeId=I%3==Pass ? Id : FGuid();
+        for(int32 I=0;I<Density.Num();++I) Density[I]=I%7==Pass ? .35f : 0.f;
+        WriteCover(Pixels.GetData(),Plan,Id,Pass!=2,Density);
+        for(int32 Y=0;Y<CoverHeight;++Y) for(int32 X=0;X<CoverWidth;++X)
+        {
+            const double Lat=(.5-(Y+.5)/CoverHeight)*UE_PI,Lon=((X+.5)/CoverWidth-.5)*2*UE_PI;
+            const FVector D(FMath::Cos(Lat)*FMath::Cos(Lon),FMath::Cos(Lat)*FMath::Sin(Lon),FMath::Sin(Lat));
+            const int32 I=Y*CoverWidth+X, Cell=Plan.CellIndex(D);
+            const bool Match=Pass!=2 && Plan.Cells[Cell].BiomeId==Id;
+            const FColor Expected(Match?255:0,uint8(FMath::RoundToInt(255*(1-FMath::Exp(-1.3*Density[I])))),0,255);
+            if(CoverCells()[I]!=Cell || Pixels[I]!=Expected)
+            {
+                AddError(FString::Printf(TEXT("Ground cover changed at %d,%d on pass %d"),X,Y,Pass));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
 FString CEPlanetSceneryReport(UObject* Object)
 {
     auto* P=Cast<ACLPlanet>(Object);auto* S=P?States.Find(P):nullptr;auto J=MakeShared<FJsonObject>();TArray<TSharedPtr<FJsonValue>> Cells,Sources;
